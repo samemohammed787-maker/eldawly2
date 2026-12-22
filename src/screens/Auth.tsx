@@ -27,6 +27,7 @@ import {
   type OtpChannel,
   type OtpGatewayStatus,
 } from '@/lib/otp-api';
+import { formatFirestoreErrorForUser } from '@/lib/firebase';
 import { isValidEgyptianPhone } from '@/lib/utils';
 
 const PREFILL_PHONE_KEY = 'dawly_prefill_phone';
@@ -288,10 +289,14 @@ export function LoginScreen() {
   const handleGoogleLogin = async (preserveTypedPhone = false) => {
     setError('');
     setLoadingGoogle(true);
-    if (preserveTypedPhone && phoneInfo.valid) {
-      sessionStorage.setItem(PREFILL_PHONE_KEY, phoneInfo.local11);
-    } else {
-      sessionStorage.removeItem(PREFILL_PHONE_KEY);
+    try {
+      if (preserveTypedPhone && phoneInfo.valid) {
+        sessionStorage.setItem(PREFILL_PHONE_KEY, phoneInfo.local11);
+      } else {
+        sessionStorage.removeItem(PREFILL_PHONE_KEY);
+      }
+    } catch {
+      // ignore storage errors
     }
     try {
       const profile = await signInWithGoogle();
@@ -302,12 +307,12 @@ export function LoginScreen() {
       );
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'تعذر تسجيل الدخول بجوجل';
-      if (msg.includes('popup-closed-by-user')) {
+      if (msg.includes('popup-closed-by-user') || msg.includes('cancelled-popup-request')) {
         setError('اتقفل شباك Google قبل إكمال الدخول — جرّب تاني');
       } else if (msg.includes('popup-blocked')) {
         setError('المتصفح منع النافذة المنبثقة — اسمح بالـ Popups وجرّب تاني');
       } else {
-        setError(msg);
+        setError(formatFirestoreErrorForUser(e, 'تعذر تسجيل الدخول بجوجل'));
       }
     } finally {
       setLoadingGoogle(false);
@@ -317,10 +322,14 @@ export function LoginScreen() {
   const handleAppleLogin = async (preserveTypedPhone = false) => {
     setError('');
     setLoadingApple(true);
-    if (preserveTypedPhone && phoneInfo.valid) {
-      sessionStorage.setItem(PREFILL_PHONE_KEY, phoneInfo.local11);
-    } else {
-      sessionStorage.removeItem(PREFILL_PHONE_KEY);
+    try {
+      if (preserveTypedPhone && phoneInfo.valid) {
+        sessionStorage.setItem(PREFILL_PHONE_KEY, phoneInfo.local11);
+      } else {
+        sessionStorage.removeItem(PREFILL_PHONE_KEY);
+      }
+    } catch {
+      // ignore storage errors
     }
     try {
       const profile = await signInWithApple();
@@ -331,14 +340,14 @@ export function LoginScreen() {
       );
     } catch (e) {
       const msg = e instanceof Error ? e.message : 'تعذر تسجيل الدخول بحساب Apple';
-      if (msg.includes('popup-closed-by-user')) {
+      if (msg.includes('popup-closed-by-user') || msg.includes('cancelled-popup-request')) {
         setError('اتقفل شباك Apple قبل إكمال الدخول — جرّب تاني');
       } else if (msg.includes('operation-not-allowed')) {
         setError('خدمة Apple Sign-In تحتاج التفعيل من إعدادات Firebase Console → Authentication');
       } else if (msg.includes('popup-blocked')) {
         setError('المتصفح منع النافذة المنبثقة — اسمح بالـ Popups وجرّب تاني');
       } else {
-        setError(msg);
+        setError(formatFirestoreErrorForUser(e, 'تعذر تسجيل الدخول بحساب Apple'));
       }
     } finally {
       setLoadingApple(false);

@@ -19,6 +19,7 @@ import {
   fetchUserAddresses,
   fetchUserFavorites,
   fetchUserNotifications,
+  formatFirestoreErrorForUser,
   makeSafeId,
   markUserNotificationRead,
   saveUserProfileCompletion,
@@ -557,7 +558,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             }
           } catch (err) {
             if (alive) {
-              showToast(err instanceof Error ? err.message : 'تعذر استرجاع الحساب', 'error');
+              showToast(formatFirestoreErrorForUser(err, 'تعذر استرجاع الحساب'), 'error');
               activeUidRef.current = null;
               setUser(null);
               resetInMemorySessionState();
@@ -592,7 +593,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
       } catch (err) {
         if (alive) {
-          showToast(err instanceof Error ? err.message : 'تعذر استرجاع الحساب', 'error');
+          showToast(formatFirestoreErrorForUser(err, 'تعذر استرجاع الحساب'), 'error');
           activeUidRef.current = null;
           setUser(null);
           resetInMemorySessionState();
@@ -631,9 +632,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const signInWithGoogle = useCallback(async (): Promise<UserProfile> => {
-    setMemoryOtpSessionToken(null);
-    await logoutOtpSession().catch(() => {});
     const fbUser = await signInWithGooglePopup();
+    setMemoryOtpSessionToken(null);
+    void logoutOtpSession().catch(() => {});
     const profile = await ensureUserProfileFromAuth(fbUser);
     if (profile.profileCompleted) clearPrefillPhone();
     setUser(profile);
@@ -647,9 +648,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [loadUserScopedCollections, navigate]);
 
   const signInWithApple = useCallback(async (): Promise<UserProfile> => {
-    setMemoryOtpSessionToken(null);
-    await logoutOtpSession().catch(() => {});
     const fbUser = await signInWithApplePopup();
+    setMemoryOtpSessionToken(null);
+    void logoutOtpSession().catch(() => {});
     const profile = await ensureUserProfileFromAuth(fbUser);
     if (profile.profileCompleted) clearPrefillPhone();
     setUser(profile);

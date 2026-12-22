@@ -14,13 +14,19 @@ import {
   collection,
   deleteDoc,
   doc,
+  enableNetwork,
   getDoc,
+  getDocFromCache,
   getDocFromServer,
   getDocs,
   getFirestore,
+  initializeFirestore,
   limit,
+  memoryLocalCache,
   onSnapshot,
   orderBy,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   query,
   serverTimestamp,
   setDoc,
@@ -28,6 +34,7 @@ import {
   updateDoc,
   where,
   writeBatch,
+  type Firestore,
   type Unsubscribe,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -63,7 +70,37 @@ import { supabase } from './supabase';
 export const ADMIN_EMAIL = 'samemohammed787@gmail.com';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+
+function createFirestoreInstance(): Firestore {
+  const dbId = firebaseConfig.firestoreDatabaseId;
+  try {
+    return initializeFirestore(
+      app,
+      {
+        experimentalForceLongPolling: true,
+        experimentalLongPollingOptions: { timeoutSeconds: 25 },
+        localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+      },
+      dbId
+    );
+  } catch {
+    try {
+      return initializeFirestore(
+        app,
+        {
+          experimentalForceLongPolling: true,
+          experimentalLongPollingOptions: { timeoutSeconds: 25 },
+          localCache: memoryLocalCache(),
+        },
+        dbId
+      );
+    } catch {
+      return getFirestore(app, dbId);
+    }
+  }
+}
+
+export const db = createFirestoreInstance();
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -122,12 +159,77 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
   throw new Error(JSON.stringify(errInfo));
 }
 
+function isOfflineFirestoreError(error: unknown): boolean {
+  const code = String((error as { code?: unknown })?.code || '').toLowerCase();
+  const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  return (
+    code === 'unavailable' ||
+    code === 'auth/network-request-failed' ||
+    msg.includes('client is offline') ||
+    msg.includes("backend didn't respond") ||
+    msg.includes('could not reach') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('unavailable') ||
+    msg.includes('network')
+  );
+}
+
+export function formatFirestoreErrorForUser(error: unknown, fallback = 'حدث خطأ في الاتصال بقاعدة البيانات'): string {
+  const raw = error instanceof Error ? error.message : String(error || '');
+  let detail = raw;
+  if (raw.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as { error?: string };
+      if (parsed?.error) detail = parsed.error;
+    } catch {
+      // keep raw
+    }
+  }
+  const lower = detail.toLowerCase();
+  if (
+    lower.includes('client is offline') ||
+    lower.includes('unavailable') ||
+    lower.includes('could not reach') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('network-request-failed') ||
+    lower.includes('network') ||
+    lower.includes("backend didn't respond")
+  ) {
+    return 'تعذر الاتصال بالسيرفر حالياً — تأكد من الإنترنت وحاول تاني';
+  }
+  if (lower.includes('permission') || lower.includes('insufficient permissions')) {
+    return 'ليست لديك صلاحية تنفيذ هذا الإجراء — تأكد من تسجيل الدخول الصحيح';
+  }
+  if (lower.includes('auth/unauthorized-domain')) {
+    return 'هذا النطاق غير مفعّل في إعدادات تسجيل الدخول بـ Firebase — أضفه في Authorized Domains';
+  }
+  if (lower.includes('auth/account-exists-with-different-credential')) {
+    return 'هذا البريد مسجّل بطريقة دخول أخرى — جرّب الدخول بها';
+  }
+  if (raw.trim().startsWith('{')) {
+    return fallback;
+  }
+  return detail || fallback;
+}
+
 export async function testConnection(): Promise<void> {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+    if (!isOfflineFirestoreError(error)) return;
+    await new Promise((r) => setTimeout(r, 800));
+    await enableNetwork(db).catch(() => {});
+    try {
+      await getDocFromServer(doc(db, 'test', 'connection'));
+    } catch (retryError) {
+      const online = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+      if (
+        online &&
+        retryError instanceof Error &&
+        retryError.message.includes('the client is offline')
+      ) {
+        console.error('Please check your Firebase configuration.');
+      }
     }
   }
 }
@@ -198,6 +300,10 @@ export async function signInWithApplePopup(): Promise<User> {
 }
 
 export async function signOutFirebase(): Promise<void> {
+  const activeUid = auth.currentUser?.uid;
+  if (activeUid) {
+    clearCachedUserProfile(activeUid);
+  }
   if (Capacitor.isNativePlatform()) {
     try {
       const { FirebaseAuthentication } = await import('@capacitor-firebase/authentication');
@@ -215,6 +321,7 @@ export async function deleteCurrentUserAccount(): Promise<void> {
     throw new Error('سجل دخول أولاً لحذف الحساب');
   }
   const uid = currentUser.uid;
+  clearCachedUserProfile(uid);
   const subCols = ['addresses', 'notifications', 'favorites'] as const;
   for (const sub of subCols) {
     const snap = await getDocs(
@@ -236,26 +343,92 @@ export async function deleteCurrentUserAccount(): Promise<void> {
   }
 }
 
+const CACHED_USER_PROFILE_PREFIX = 'dawly_fb_profile_v1_';
+
+function mapUserProfileDoc(uid: string, d: Record<string, unknown>): UserProfile {
+  return {
+    id: String(d.uid || uid),
+    uid: String(d.uid || uid),
+    email: typeof d.email === 'string' ? d.email : '',
+    name: typeof d.name === 'string' ? d.name : 'عميل الدولي',
+    phone: typeof d.phone === 'string' ? d.phone : '',
+    avatar_url: typeof d.photoUrl === 'string' ? d.photoUrl : null,
+    points: typeof d.points === 'number' ? d.points : 0,
+    blocked: Boolean(d.blocked),
+    profileCompleted: Boolean(d.profileCompleted),
+    role: 'customer',
+  };
+}
+
+function readCachedUserProfile(uid: string): UserProfile | null {
+  try {
+    const raw = localStorage.getItem(`${CACHED_USER_PROFILE_PREFIX}${uid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as UserProfile;
+    if (!parsed || parsed.uid !== uid) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedUserProfile(profile: UserProfile): void {
+  try {
+    localStorage.setItem(`${CACHED_USER_PROFILE_PREFIX}${profile.uid}`, JSON.stringify(profile));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function clearCachedUserProfile(uid: string): void {
+  try {
+    localStorage.removeItem(`${CACHED_USER_PROFILE_PREFIX}${uid}`);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export async function fetchUserProfile(uid: string): Promise<UserProfile | null> {
   const path = `users/${uid}`;
+  const docRef = doc(db, 'users', uid);
   try {
-    const snap = await getDoc(doc(db, 'users', uid));
+    const snap = await getDoc(docRef);
     if (!snap.exists()) return null;
-    const d = snap.data();
-    return {
-      id: String(d.uid || uid),
-      uid: String(d.uid || uid),
-      email: typeof d.email === 'string' ? d.email : '',
-      name: typeof d.name === 'string' ? d.name : 'عميل الدولي',
-      phone: typeof d.phone === 'string' ? d.phone : '',
-      avatar_url: typeof d.photoUrl === 'string' ? d.photoUrl : null,
-      points: typeof d.points === 'number' ? d.points : 0,
-      blocked: Boolean(d.blocked),
-      profileCompleted: Boolean(d.profileCompleted),
-      role: 'customer',
-    };
+    const profile = mapUserProfileDoc(uid, snap.data() as Record<string, unknown>);
+    writeCachedUserProfile(profile);
+    return profile;
   } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
+    if (!isOfflineFirestoreError(error)) {
+      handleFirestoreError(error, OperationType.GET, path);
+    }
+
+    try {
+      const cachedSnap = await getDocFromCache(docRef);
+      if (cachedSnap.exists()) {
+        const profile = mapUserProfileDoc(uid, cachedSnap.data() as Record<string, unknown>);
+        writeCachedUserProfile(profile);
+        return profile;
+      }
+    } catch {
+      // cache miss
+    }
+
+    await enableNetwork(db).catch(() => {});
+    await new Promise((r) => setTimeout(r, 450));
+
+    try {
+      const retrySnap = await getDoc(docRef);
+      if (!retrySnap.exists()) return null;
+      const profile = mapUserProfileDoc(uid, retrySnap.data() as Record<string, unknown>);
+      writeCachedUserProfile(profile);
+      return profile;
+    } catch (retryError) {
+      if (isOfflineFirestoreError(retryError)) {
+        const localCached = readCachedUserProfile(uid);
+        if (localCached) return localCached;
+      }
+      handleFirestoreError(retryError, OperationType.GET, path);
+    }
   }
 }
 
@@ -308,56 +481,82 @@ export function syncCustomerRecordToReplica(profile: Partial<UserProfile> & { id
   );
 }
 
+const inFlightEnsureProfile = new Map<string, Promise<UserProfile>>();
+
 export async function ensureUserProfileFromAuth(fbUser: User): Promise<UserProfile> {
   const uid = fbUser.uid;
-  const path = `users/${uid}`;
-  const existing = await fetchUserProfile(uid);
-  if (existing) {
-    if (existing.blocked) {
-      throw new Error('هذا الحساب محظور. تواصل مع الدعم.');
+  const activePromise = inFlightEnsureProfile.get(uid);
+  if (activePromise) return activePromise;
+
+  const task = (async (): Promise<UserProfile> => {
+    const path = `users/${uid}`;
+    const existing = await fetchUserProfile(uid);
+    if (existing) {
+      if (existing.blocked) {
+        throw new Error('هذا الحساب محظور. تواصل مع الدعم.');
+      }
+      syncCustomerRecordToReplica(existing);
+      return existing;
     }
-    syncCustomerRecordToReplica(existing);
-    return existing;
-  }
 
-  const rawName = (fbUser.displayName || '').trim();
-  const safeName = (rawName.length >= 2 ? rawName : 'عميل الدولي').slice(0, 80);
-  const safeEmail = (fbUser.email || '').trim().slice(0, 200);
-  const safePhone = normalizePhoneFromAuth(fbUser.phoneNumber);
-  const safePhoto = fbUser.photoURL ? fbUser.photoURL.slice(0, 500) : null;
+    const rawName = (fbUser.displayName || '').trim();
+    const safeName = (rawName.length >= 2 ? rawName : 'عميل الدولي').slice(0, 80);
+    const safeEmail = (fbUser.email || '').trim().slice(0, 200);
+    const safePhone = normalizePhoneFromAuth(fbUser.phoneNumber);
+    const safePhoto = fbUser.photoURL ? fbUser.photoURL.slice(0, 500) : null;
 
-  try {
-    await setDoc(doc(db, 'users', uid), {
+    try {
+      await setDoc(doc(db, 'users', uid), {
+        uid,
+        email: safeEmail,
+        name: safeName,
+        phone: safePhone,
+        photoUrl: safePhoto,
+        points: 0,
+        role: 'customer',
+        profileCompleted: false,
+        blocked: false,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      // Another tab/device may have created the doc concurrently (making setDoc hit update rules)
+      const raceExisting = await fetchUserProfile(uid).catch(() => null);
+      if (raceExisting) {
+        if (raceExisting.blocked) {
+          throw new Error('هذا الحساب محظور. تواصل مع الدعم.');
+        }
+        syncCustomerRecordToReplica(raceExisting);
+        return raceExisting;
+      }
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+
+    const profile: UserProfile = {
+      id: uid,
       uid,
       email: safeEmail,
       name: safeName,
       phone: safePhone,
-      photoUrl: safePhoto,
+      avatar_url: safePhoto,
       points: 0,
-      role: 'customer',
-      profileCompleted: false,
       blocked: false,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
+      profileCompleted: false,
+      role: 'customer',
+    };
+    writeCachedUserProfile(profile);
+    syncCustomerRecordToReplica(profile);
+    return profile;
+  })();
 
-  const profile: UserProfile = {
-    id: uid,
-    uid,
-    email: safeEmail,
-    name: safeName,
-    phone: safePhone,
-    avatar_url: safePhoto,
-    points: 0,
-    blocked: false,
-    profileCompleted: false,
-    role: 'customer',
-  };
-  syncCustomerRecordToReplica(profile);
-  return profile;
+  inFlightEnsureProfile.set(uid, task);
+  try {
+    return await task;
+  } finally {
+    if (inFlightEnsureProfile.get(uid) === task) {
+      inFlightEnsureProfile.delete(uid);
+    }
+  }
 }
 
 export async function saveUserProfileCompletion(
