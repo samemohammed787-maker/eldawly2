@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">الدولي - El Dawly</string>
+    <string name="title_activity_main">الدولي - El Dawly</string>
+    <string name="package_name">com.eldawly.delivery</string>
+    <string name="custom_url_scheme">com.eldawly.delivery</string>
+</resources>
